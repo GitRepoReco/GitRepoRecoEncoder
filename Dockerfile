@@ -22,7 +22,7 @@ ENV PYTHONUNBUFFERED=1 \
     TOKENIZERS_PARALLELISM=false
 
 WORKDIR /app
-.github/workflows/build-deploy-docker.yml
+
 COPY requirements.txt .
 
 # PyTorch d'abord, puis le reste (sentence-transformers ne le réinstalle pas).
