@@ -169,10 +169,24 @@ def get_model():
         import torch
         from sentence_transformers import SentenceTransformer
 
-        device = DEVICE or ("cuda" if torch.cuda.is_available() else "cpu")
-        model = SentenceTransformer(MODEL_NAME, device=device)
+        device = DEVICE
+        if device:
+            backend = device.split(":", 1)[0]
+            if backend != "cpu":
+                accelerator = getattr(torch, backend, None)
+                if accelerator is None or not accelerator.is_available():
+                    raise RuntimeError(f"Le périphérique {device!r} n'est pas disponible.")
+        elif getattr(torch, "xpu", None) and torch.xpu.is_available():
+            device = "xpu"
+        else:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = SentenceTransformer(
+            MODEL_NAME,
+            device=device,
+            local_files_only=os.getenv("HF_HUB_OFFLINE", "0") == "1",
+        )
         model.max_seq_length = MAX_SEQ_LENGTH
-        use_half = HALF and device.startswith("cuda")
+        use_half = HALF and device.split(":", 1)[0] in {"xpu", "cuda"}
         if use_half:
             model.half()
         print(f"Modèle chargé | périphérique={device} | batch={BATCH_SIZE} | fp16={use_half} "

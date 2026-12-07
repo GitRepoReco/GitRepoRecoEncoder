@@ -1,37 +1,39 @@
 # Service de vectorisation (multilingual-e5-base) : encode les dépôts nouveaux/modifiés
-# et les insère directement dans la table d'embeddings. Connexions PostgreSQL via psycopg2.
+# et les insère directement dans la table d'embeddings.
 #
-# Build GPU (par défaut, torch de PyPI embarque CUDA) :
+# Build Intel GPU (XPU, valeur par défaut) :
 #   docker build -t repo-embedder .
-# Build CPU uniquement (image plus légère) :
+# Build CPU uniquement :
 #   docker build -t repo-embedder --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu .
-#
-# Run GPU : nécessite NVIDIA Container Toolkit sur l'hôte et `--gpus all`.
 FROM python:3.12-slim
 
-ARG TORCH_INDEX_URL=""
-
+ARG TORCH_INDEX_URL="https://download.pytorch.org/whl/xpu"
+ARG TORCH_VERSION=2.15.0
+ARG MODEL_NAME=intfloat/multilingual-e5-base
 ARG APP_VERSION=dev
 
 ENV APP_VERSION=${APP_VERSION}
 
 ENV PYTHONUNBUFFERED=1 \
-    HF_HOME=/opt/hf-cache
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_HOME=/opt/hf-cache \
+    TOKENIZERS_PARALLELISM=false
 
 WORKDIR /app
-
-COPY requirements.txt
+.github/workflows/build-deploy-docker.yml
+COPY requirements.txt .
 
 # PyTorch d'abord, puis le reste (sentence-transformers ne le réinstalle pas).
 RUN if [ -n "$TORCH_INDEX_URL" ]; then \
-        pip install --no-cache-dir torch --index-url "$TORCH_INDEX_URL"; \
+        python -m pip install "torch==${TORCH_VERSION}" --index-url "$TORCH_INDEX_URL"; \
     else \
-        pip install --no-cache-dir torch; \
+        python -m pip install "torch==${TORCH_VERSION}"; \
     fi \
-    && pip install --no-cache-dir -r requirements.txt
+    && python -m pip install -r requirements.txt
 
 # Le modèle est téléchargé à la construction : pas de téléchargement (ni de limite Hugging Face) au démarrage.
-ARG MODEL_NAME=intfloat/multilingual-e5-base
 RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('${MODEL_NAME}')"
 
 COPY app ./app 
@@ -39,18 +41,23 @@ COPY app ./app
 # --- Variables d'environnement NON secrètes (surchargeables au `docker run` / dans le compose) ---
 ENV POSTGRES_HOST=postgres \
     POSTGRES_PORT=5432 \
-    POSTGRES_DB=postgres  \
+    POSTGRES_DB=github_data \
     EMBEDER_DB_USER=embeder_user \
     MODEL_NAME=${MODEL_NAME} \
+    DEVICE=xpu \
     BATCH_SIZE=64 \
     CHUNK_ROWS=2000 \
     MAX_SEQ_LENGTH=512 \
     README_MAX_CHARS=2000 \
-    HALF=0 \
-    SYNC_INTERVAL=604800\
-    LIMIT=0\
+    HALF=1 \
+    SYNC_INTERVAL=3600 \
+    LIMIT=0 \
+    SHOW_PROGRESS=0 \
+    ZE_AFFINITY_MASK=0 \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1
 
 # Les mots de passe (POSTGRES_PASSWORD, EMBEDER_DB_PASSWORD) ne sont PAS dans l'image :
 # ils seraient lisibles par quiconque a l'image (docker history). Ils sont passés à l'exécution.
 
-CMD ["python", "embed_repos.py", "sync"]
+CMD ["python", "-m", "app.embed_repos", "sync"]

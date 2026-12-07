@@ -1,28 +1,60 @@
-# Exemple à intégrer au docker-compose existant (à adapter par celui qui gère le Docker).
-# Les secrets viennent d'un fichier .env à côté du compose (ignoré par Git) :
-#   POSTGRES_USER=...
-#   POSTGRES_PASSWORD=...
-#   EMBEDER_DB_USER=...
-#   EMBEDER_DB_PASSWORD=...
 services:
   embedder:
-    build: ./embedder            # dossier contenant le Dockerfile et embed_repos.py
+    build:
+      context: .
+      args:
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/xpu}
+        TORCH_VERSION: ${TORCH_VERSION:-2.15.0}
+        MODEL_NAME: ${MODEL_NAME:-intfloat/multilingual-e5-base}
+    container_name: gitreporeco_encoder
+    init: true
     restart: unless-stopped
-    depends_on:
-      - db                       # nom du service Postgres du compose
+
     environment:
-      POSTGRES_HOST: db
-      POSTGRES_PORT: "5432"
-      POSTGRES_DB: github_data
-      EMBEDER_DB_USER: ${EMBEDER_DB_USER}
-      EMBEDER_DB_PASSWORD: ${EMBEDER_DB_PASSWORD}
-      BATCH_SIZE: "64"
-      SYNC_INTERVAL: "3600"      # une passe par heure ; 0 = une seule passe puis arrêt
-    # GPU NVIDIA (retirer ce bloc pour tourner sur CPU, et builder avec TORCH_INDEX_URL cpu) :
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-github_data}
+      EMBEDER_DB_USER: ${EMBEDER_DB_USER:-embeder_user}
+      EMBEDER_DB_PASSWORD: ${EMBEDER_DB_PASSWORD:-embeder_password_change_me}
+      DEVICE: ${DEVICE:-xpu}
+      BATCH_SIZE: ${BATCH_SIZE:-64}
+      CHUNK_ROWS: ${CHUNK_ROWS:-2000}
+      MAX_SEQ_LENGTH: ${MAX_SEQ_LENGTH:-512}
+      README_MAX_CHARS: ${README_MAX_CHARS:-2000}
+      HALF: ${HALF:-1}
+      SYNC_INTERVAL: ${SYNC_INTERVAL:-3600}
+      LIMIT: ${LIMIT:-0}
+      SHOW_PROGRESS: ${SHOW_PROGRESS:-0}
+      ZE_AFFINITY_MASK: ${ZE_AFFINITY_MASK:-0}
+
+    # Intel GPU: PyTorch XPU accède directement aux nœuds DRM de l'hôte.
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-992}"
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, sys, torch; backend = os.getenv('DEVICE', 'xpu').split(':', 1)[0]; available = backend == 'cpu' or getattr(torch, backend).is_available(); sys.exit(0 if available else 1)"
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    networks:
+      - gitreporeco-net
+
+networks:
+  gitreporeco-net:
+    name: gitreporeco-net
+    external: true

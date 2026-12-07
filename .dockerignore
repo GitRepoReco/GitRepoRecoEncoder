@@ -1,0 +1,6 @@
+/demo
+/__pycache__
+/app/__pycache__
+/.env*
+/app/__pycache__/*
+.git/

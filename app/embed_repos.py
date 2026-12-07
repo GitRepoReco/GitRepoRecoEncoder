@@ -21,6 +21,11 @@ import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
+if __package__:
+    from .device_utils import device_type, resolve_device
+else:
+    from device_utils import device_type, resolve_device
+
 
 # Configuration
 def _int(name, default):
@@ -48,6 +53,7 @@ LIMIT = _int("LIMIT", 0)
 FULL_CHECK = os.getenv("FULL_CHECK", "0") == "1"
 SYNC_INTERVAL = _int("SYNC_INTERVAL", 0)
 SHOW_PROGRESS = os.getenv("SHOW_PROGRESS", "1") == "1"
+LOCAL_FILES_ONLY = os.getenv("HF_HUB_OFFLINE", "0") == "1"
 
 
 # Connexions 
@@ -181,24 +187,24 @@ def text_hash(text):
 
 # Modèle
 _MODEL = None
+_RUNTIME_DEVICE = None
 
 
 def get_model():
     """Chargé à la demande (et une seule fois) : une passe 'sync' sans rien à faire ne charge pas le modèle."""
     global _MODEL
     if _MODEL is None:
-        import torch
         from sentence_transformers import SentenceTransformer
 
-        device = DEVICE or ("cuda" if torch.cuda.is_available() else "cpu")
-        model = SentenceTransformer(MODEL_NAME, device=device)
+        device = _RUNTIME_DEVICE or resolve_device(DEVICE)
+        model = SentenceTransformer(MODEL_NAME, device=device, local_files_only=LOCAL_FILES_ONLY)
         model.max_seq_length = MAX_SEQ_LENGTH
-        use_half = HALF and device.startswith("cuda")
+        use_half = HALF and device_type(device) in {"xpu", "cuda"}
         if use_half:
             model.half()
         print(f"Modèle chargé | périphérique={device} | batch={BATCH_SIZE} | fp16={use_half} "
               f"| max_seq_length={MAX_SEQ_LENGTH} | README_MAX_CHARS={README_MAX_CHARS}", flush=True)
-        if device == "cpu":
+        if device_type(device) == "cpu":
             print("ATTENTION : exécution sur CPU, l'encodage sera lent.", flush=True)
         _MODEL = model
     return _MODEL
@@ -292,6 +298,9 @@ def sync_once():
 def main():
     mode = sys.argv[1] if len(sys.argv) == 2 else None
     if mode == "sync":
+        global _RUNTIME_DEVICE
+        _RUNTIME_DEVICE = resolve_device(DEVICE)
+        print(f"Périphérique vérifié : {_RUNTIME_DEVICE}", flush=True)
         if SYNC_INTERVAL <= 0:
             sync_once()
         else:
