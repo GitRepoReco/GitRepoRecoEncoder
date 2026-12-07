@@ -32,7 +32,7 @@ services:
       - /dev/dri:/dev/dri
     group_add:
       - "${VIDEO_GID:-44}"
-      - "${RENDER_GID:-992}"
+      - "${RENDER_GID:-107}"
 
     healthcheck:
       test:

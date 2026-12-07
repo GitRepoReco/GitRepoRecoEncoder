@@ -21,6 +21,24 @@ ENV PYTHONUNBUFFERED=1 \
     HF_HOME=/opt/hf-cache \
     TOKENIZERS_PARALLELISM=false
 
+# Intel GPU compute runtime — Level Zero GPU ICD (libze_intel_gpu.so)
+# La roue PyTorch XPU embarque le loader (libze_loader) mais PAS l'ICD GPU.
+# Sans ce paquet, Level Zero trouve 0 périphérique même si /dev/dri est monté.
+# Les paquets Intel Noble fonctionnent sur Debian Bookworm (python:3.12-slim).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gpg curl ca-certificates \
+    && curl -fsSL https://repositories.intel.com/gpu/intel-gpg-public-key.asc \
+       | gpg --dearmor -o /usr/share/keyrings/intel-graphics.gpg \
+    && printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] \
+https://repositories.intel.com/gpu/ubuntu noble unified\n' \
+       > /etc/apt/sources.list.d/intel-gpu.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+       intel-level-zero-gpu \
+       level-zero \
+    && apt-get purge -y --auto-remove gpg curl \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 COPY requirements.txt .
