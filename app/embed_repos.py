@@ -1,29 +1,36 @@
 """
-Vectorisation des dépôts GitHub avec multilingual-e5-base (768 dim). Connexions PostgreSQL via psycopg2.
+Vectorisation des dépôts GitHub avec un modèle d'embeddings (par défaut multilingual-e5-base, 768 dim).
+Connexions PostgreSQL via psycopg2.
 
-Trois modes :
   python embed_repos.py sync     -> mode Docker : encode les dépôts NOUVEAUX ou MODIFIÉS et les insère
-                                    directement dans la table d'embeddings (aucun fichier .npz).
-                                    Sert aussi au remplissage initial si le conteneur a un GPU.
+                                    directement dans la table d'embeddings
+
+Pipeline : pendant que le GPU encode le lot N, un thread lit en base et prépare le lot N+1
+(requête + nettoyage + construction du texte) voir Prefetcher.py
+
+Le nom du modèle (MODEL_NAME) est relu au début de CHAQUE passe de sync, et le modèle est rechargé s'il a changé.
 
 IMPORTANT : le modèle, MAX_SEQ_LENGTH, README_MAX_CHARS, HALF et le nettoyage doivent rester
 identiques pour tous les vecteurs de la table, sinon les anciens et les nouveaux ne sont plus comparables.
 """
+import gc
 import hashlib
 import json
+import math
 import os
 import re
 import sys
 import time
-
 import numpy as np
 import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
 if __package__:
+    from . import Prefetcher
     from .device_utils import device_type, resolve_device
 else:
+    import Prefetcher
     from device_utils import device_type, resolve_device
 
 
@@ -39,9 +46,12 @@ EMBEDER_DB_USER = os.getenv("EMBEDER_DB_USER", "embeder_user")
 EMBEDER_DB_PASSWORD = os.getenv("EMBEDER_DB_PASSWORD", "embeder_password_change_me")
 EMBEDDINGS_TABLE = "embedding.repo_embeddings"
 
-MODEL_NAME = os.getenv("MODEL_NAME", "intfloat/multilingual-e5-base")
+DEFAULT_MODEL_NAME = "intfloat/multilingual-e5-base"
 BATCH_SIZE = _int("BATCH_SIZE", 64)
 CHUNK_ROWS = _int("CHUNK_ROWS", 2000)
+
+# Nombre de lots préparés à l'avance
+PREFETCH_CHUNKS = 1
 MAX_SEQ_LENGTH = _int("MAX_SEQ_LENGTH", 512)
 README_MAX_CHARS = _int("README_MAX_CHARS", 2000)
 
@@ -55,8 +65,10 @@ SYNC_INTERVAL = _int("SYNC_INTERVAL", 0)
 SHOW_PROGRESS = os.getenv("SHOW_PROGRESS", "1") == "1"
 LOCAL_FILES_ONLY = os.getenv("HF_HUB_OFFLINE", "0") == "1"
 
+# Relecture du nom de modèle
+def current_model_name():
+    return os.getenv("MODEL_NAME") or DEFAULT_MODEL_NAME
 
-# Connexions 
 def _connect():
     return psycopg2.connect(host=PG_HOST, port=PG_PORT, dbname=PG_DB,
                             user=EMBEDER_DB_USER, password=EMBEDER_DB_PASSWORD, connect_timeout=10)
@@ -67,7 +79,7 @@ def table_ident():
 
 
 def upsert_sql():
-    # Le "%s" unique après VALUES est rempli par psycopg2.extras.execute_values.
+    # Le "%s" unique après VALUES est rempli par psycopg2.extras.execute_values
     return sql.SQL(
         "INSERT INTO {} (repository_id, embedding, text_hash, model_name) "
         "VALUES %s "
@@ -82,7 +94,7 @@ def upsert_rows(cur, rows):
     execute_values(cur, upsert_sql(), rows, page_size=500)
 
 
-# Dernier README de chaque dépôt (LEFT JOIN : on garde les dépôts sans README).
+# Dernier README de chaque dépôt (LEFT JOIN : on garde les dépôts sans README)
 _SELECT = f"""
 SELECT r.id, r.name, r.description, r.topics, r.languages,
        LEFT(m.content, {README_FETCH_CHARS}) AS readme
@@ -96,7 +108,7 @@ LEFT JOIN LATERAL (
 """
 QUERY_BY_IDS = _SELECT + "WHERE r.id = ANY(%s)"
 
-# Passe légère : uniquement des dates, pas de contenu de README.
+# Passe légère : uniquement des dates, pas de contenu de README
 QUERY_CHANGES = """
 SELECT r.id, GREATEST(r.updated_at, m.collected_at) AS changed_at
 FROM github.repositories r
@@ -108,7 +120,7 @@ LEFT JOIN LATERAL (
 ) m ON TRUE
 """
 
-# Nettoyage et construction du texte (INCHANGÉ par rapport aux tests validés)
+# Nettoyage et construction du texte
 def clean_readme(text):
     if not text:
         return ""
@@ -125,14 +137,14 @@ def clean_readme(text):
     - marqueurs markdown en début de ligne
     """
 
-    text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)           
-    text = re.sub(r"```.*?```", " ", text, flags=re.S)            
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)             
-    text = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)", " ", text)  
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)          
-    text = re.sub(r"<[^>]+>", " ", text)                         
-    text = re.sub(r"https?://\S+", " ", text)                     
-    text = re.sub(r"^[#>\-\*\|=_~`\s]+", "", text, flags=re.M)    
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"^[#>\-\*\|=_~`\s]+", "", text, flags=re.M)
     text = re.sub(r"[|=_~`*]{2,}", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:README_MAX_CHARS]
@@ -187,41 +199,81 @@ def text_hash(text):
 
 # Modèle
 _MODEL = None
+_MODEL_NAME = None
 _RUNTIME_DEVICE = None
 
 
-def get_model():
-    """Chargé à la demande (et une seule fois) : une passe 'sync' sans rien à faire ne charge pas le modèle."""
-    global _MODEL
+def get_model(model_name):
+    """Chargé à la demande ; rechargé automatiquement si `model_name` a changé depuis le dernier appel."""
+    global _MODEL, _MODEL_NAME
+    if _MODEL is not None and _MODEL_NAME != model_name:
+        print(f"Changement de modèle : {_MODEL_NAME} -> {model_name}", flush=True)
+        # Abandon de l'ancien modèle
+        _MODEL = None
+        gc.collect()
     if _MODEL is None:
         from sentence_transformers import SentenceTransformer
 
         device = _RUNTIME_DEVICE or resolve_device(DEVICE)
-        model = SentenceTransformer(MODEL_NAME, device=device, local_files_only=LOCAL_FILES_ONLY)
+        model = SentenceTransformer(model_name, device=device, local_files_only=LOCAL_FILES_ONLY)
         model.max_seq_length = MAX_SEQ_LENGTH
         use_half = HALF and device_type(device) in {"xpu", "cuda"}
         if use_half:
             model.half()
-        print(f"Modèle chargé | périphérique={device} | batch={BATCH_SIZE} | fp16={use_half} "
+        print(f"Modèle chargé : {model_name} | périphérique={device} | batch={BATCH_SIZE} | fp16={use_half} "
               f"| max_seq_length={MAX_SEQ_LENGTH} | README_MAX_CHARS={README_MAX_CHARS}", flush=True)
         if device_type(device) == "cpu":
             print("ATTENTION : exécution sur CPU, l'encodage sera lent.", flush=True)
-        _MODEL = model
+        _MODEL, _MODEL_NAME = model, model_name
     return _MODEL
 
 
-def embed(texts):
-    emb = get_model().encode(texts, batch_size=BATCH_SIZE, normalize_embeddings=True,
-                             show_progress_bar=SHOW_PROGRESS).astype(np.float32)
-    # Renormalisation en float32 (utile si le modèle tourne en fp16).
+def embed(texts, model_name):
+    emb = get_model(model_name).encode(texts, batch_size=BATCH_SIZE, normalize_embeddings=True,
+                                       show_progress_bar=SHOW_PROGRESS).astype(np.float32)
+    # Renormalisation en float32 (utile si le modèle tourne en fp16)
     emb /= np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-12)
     return emb
+
+# Construit le chunk toujours exécuté dans le thread de préchargement
+def _prepare_chunk(conn, batch, existing, model_name):
+    with conn.cursor() as cur:
+        cur.execute(QUERY_BY_IDS, (batch,))
+        rows = cur.fetchall()
+
+    ids, texts, hashes, same = [], [], [], []
+    for rid, name, desc, topics, langs, readme in rows:
+        text = build_text(name, desc, topics, langs, readme)
+        h = text_hash(text)
+        old = existing.get(rid)
+        if old and old[0] == h and old[1] == model_name:
+            # texte identique : inutile de ré-encoder
+            same.append(rid)
+            continue
+        ids.append(rid)
+        texts.append(text)
+        hashes.append(h)
+    return ids, texts, hashes, same
+
+# Génère les chunk préparés via sa connexion (une connexion par thread)
+def _chunk_source(todo, existing, model_name):
+    conn = _connect()
+    conn.autocommit = True
+    try:
+        for i in range(0, len(todo), CHUNK_ROWS):
+            ids, texts, hashes, same = _prepare_chunk(conn, todo[i:i + CHUNK_ROWS], existing, model_name)
+            yield i // CHUNK_ROWS + 1, ids, texts, hashes, same
+    finally:
+        conn.close()
+
 
 # Sync vectorisation puis ingestion en base direct
 def sync_once():
     from pgvector.psycopg2 import register_vector
 
     t0 = time.time()
+    # Récupération du modèle a chaque passe
+    model_name = current_model_name()
     conn = _connect()
     conn.autocommit = True
     try:
@@ -234,7 +286,7 @@ def sync_once():
             existing = {rid: (h, m, at) for rid, h, m, at in cur.fetchall()}
         conn.commit()
 
-        # Passe légère : quels dépôts sont nouveaux ou ont changé depuis leur vectorisation ?
+        # Vérifie quels dépôts sont nouveaux ou ont changé depuis leur vectorisation 
         with conn.cursor() as cur:
             cur.execute(QUERY_CHANGES)
             changes = cur.fetchall()
@@ -243,50 +295,43 @@ def sync_once():
             old = existing.get(rid)
             if (old is None
                     or FULL_CHECK
-                    or old[1] != MODEL_NAME
+                    or old[1] != model_name
                     or (changed_at is not None and old[2] is not None and changed_at > old[2])):
                 todo.append(rid)
         if LIMIT:
             todo = todo[:LIMIT]
-        print(f"{len(changes)} dépôts en base | {len(existing)} déjà vectorisés | {len(todo)} à traiter.", flush=True)
+        print(f"Modèle : {model_name} | {len(changes)} dépôts en base | {len(existing)} déjà vectorisés "
+              f"| {len(todo)} à traiter.", flush=True)
+        stale = sum(1 for v in existing.values() if v[1] != model_name)
+        if stale:
+            print(f"ATTENTION : {stale} dépôts ont été vectorisés avec un autre modèle et seront ré-encodés.",
+                  flush=True)
 
         inserted = unchanged = 0
-        for i in range(0, len(todo), CHUNK_ROWS):
-            batch = todo[i:i + CHUNK_ROWS]
-            with conn.cursor() as cur:
-                cur.execute(QUERY_BY_IDS, (batch,))
-                rows = cur.fetchall()
-
-            ids, texts, hashes, same = [], [], [], []
-            for rid, name, desc, topics, langs, readme in rows:
-                text = build_text(name, desc, topics, langs, readme)
-                h = text_hash(text)
-                old = existing.get(rid)
-                if old and old[0] == h and old[1] == MODEL_NAME:
-                    # texte identique : inutile de ré-encoder
-                    same.append(rid)
-                    continue
-                ids.append(rid)
-                texts.append(text)
-                hashes.append(h)
-
-            with conn.cursor() as cur:
-                if same:
-                    # On "touche" embedded_at pour ne pas les retraiter à chaque passe.
-                    cur.execute(
-                        sql.SQL("UPDATE {} SET embedded_at = now() WHERE repository_id = ANY(%s)")
-                        .format(table_ident()),
-                        (same,),
-                    )
-                if ids:
-                    emb = embed(texts)
-                    upsert_rows(cur, [(rid, e, h, MODEL_NAME) for rid, e, h in zip(ids, emb, hashes)])
-            # un commit par lot : une interruption ne perd presque rien
-            conn.commit()
-            inserted += len(ids)
-            unchanged += len(same)
-            print(f"  lot {i // CHUNK_ROWS + 1} : {len(ids)} vectorisés, {len(same)} inchangés "
-                  f"(total {inserted + unchanged}/{len(todo)})", flush=True)
+        if todo:
+            n_chunks = math.ceil(len(todo) / CHUNK_ROWS)
+            with Prefetcher.Prefetcher(lambda: _chunk_source(todo, existing, model_name), PREFETCH_CHUNKS) as chunks:
+                # Le thread prépare le 1er lot pendant qu'on charge le modèle
+                get_model(model_name)
+                for n, ids, texts, hashes, same in chunks:
+                    with conn.cursor() as cur:
+                        if same:
+                            # On met à jour embedded_at pour ne pas les retraiter à chaque passe
+                            cur.execute(
+                                sql.SQL("UPDATE {} SET embedded_at = now() WHERE repository_id = ANY(%s)")
+                                .format(table_ident()),
+                                (same,),
+                            )
+                        if ids:
+                            emb = embed(texts, model_name)
+                            upsert_rows(cur, [(rid, e, h, model_name) for rid, e, h in zip(ids, emb, hashes)])
+                    # un commit par chunk pour perdre le moins possible lors d'une possible interuption
+                    conn.commit()
+                    inserted += len(ids)
+                    unchanged += len(same)
+                    print(f"  lot {n}/{n_chunks} : {len(ids)} vectorisés, {len(same)} inchangés "
+                          f"(total {inserted + unchanged}/{len(todo)})", flush=True)
+                print(f"  attente cumulée d'un lot préchargé : {chunks.wait_seconds:.1f} s ", flush=True)
     except Exception:
         conn.rollback()
         raise
@@ -309,7 +354,7 @@ def main():
                 try:
                     sync_once()
                 # on ne tue pas le service pour une erreur ponctuelle
-                except Exception as exc:  
+                except Exception as exc:
                     print(f"Erreur pendant la passe : {exc}", flush=True)
                 time.sleep(SYNC_INTERVAL)
     else:

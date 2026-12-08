@@ -26,6 +26,7 @@ services:
       LIMIT: ${LIMIT:-0}
       SHOW_PROGRESS: ${SHOW_PROGRESS:-0}
       ZE_AFFINITY_MASK: ${ZE_AFFINITY_MASK:-0}
+      MODEL_NAME: ${MODEL_NAME:-intfloat/multilingual-e5-base}
 
     # Intel GPU: PyTorch XPU accède directement aux nœuds DRM de l'hôte.
     devices:
