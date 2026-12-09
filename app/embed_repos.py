@@ -23,14 +23,18 @@ import sys
 import time
 import numpy as np
 import psycopg2
+import traceback
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
 if __package__:
-    from . import Prefetcher
+    from .clean_text import languages_to_text, build_text, text_hash, clean_readme, README_MAX_CHARS
+    from . import prefetcher
     from .device_utils import device_type, resolve_device
 else:
-    import Prefetcher
+    
+    from clean_text import languages_to_text, build_text, text_hash, clean_readme, README_MAX_CHARS
+    import prefetcher
     from device_utils import device_type, resolve_device
 
 
@@ -53,7 +57,6 @@ CHUNK_ROWS = _int("CHUNK_ROWS", 2000)
 # Nombre de lots préparés à l'avance
 PREFETCH_CHUNKS = 1
 MAX_SEQ_LENGTH = _int("MAX_SEQ_LENGTH", 512)
-README_MAX_CHARS = _int("README_MAX_CHARS", 2000)
 
 # on ne ramène de la base que le début du README
 README_FETCH_CHARS = _int("README_FETCH_CHARS", 8000)
@@ -71,7 +74,8 @@ def current_model_name():
 
 def _connect():
     return psycopg2.connect(host=PG_HOST, port=PG_PORT, dbname=PG_DB,
-                            user=EMBEDER_DB_USER, password=EMBEDER_DB_PASSWORD, connect_timeout=10)
+                            user=EMBEDER_DB_USER, password=EMBEDER_DB_PASSWORD, connect_timeout=10,
+                            keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
 
 def table_ident():
     """EMBEDDINGS_TABLE = 'schema.table' -> identifiant SQL correctement échappé."""
@@ -117,85 +121,14 @@ LEFT JOIN LATERAL (
     WHERE repository_id = r.id
     ORDER BY collected_at DESC
     LIMIT 1
-) m ON TRUE
+) m ON TRUE 
+LEFT JOIN {table} e ON e.repository_id = r.id
+WHERE e.repository_id IS NULL
+   OR e.model_name IS DISTINCT FROM %s
+   OR (GREATEST(r.updated_at, m.collected_at) IS NOT NULL
+       AND e.embedded_at IS NOT NULL
+       AND GREATEST(r.updated_at, m.collected_at) > e.embedded_at)
 """
-
-# Nettoyage et construction du texte
-def clean_readme(text):
-    if not text:
-        return ""
-
-    """
-    Nettoyage :
-    - commentaires HTML
-    - blocs de code
-    - images / badges markdown
-    - badges cliquables
-    - [texte](url) -> texte
-    - balises HTML
-    - URLs nues
-    - marqueurs markdown en début de ligne
-    """
-
-    text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
-    text = re.sub(r"```.*?```", " ", text, flags=re.S)
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
-    text = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)", " ", text)
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"https?://\S+", " ", text)
-    text = re.sub(r"^[#>\-\*\|=_~`\s]+", "", text, flags=re.M)
-    text = re.sub(r"[|=_~`*]{2,}", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text[:README_MAX_CHARS]
-
-
-def languages_to_text(languages, top=3):
-    """languages est un JSONB : dict {nom: octets} ou liste de {name, size}."""
-    if not languages:
-        return ""
-    if isinstance(languages, str):
-        try:
-            languages = json.loads(languages)
-        except ValueError:
-            return ""
-    names = []
-    if isinstance(languages, dict):
-        names = [k for k, _ in sorted(languages.items(), key=lambda kv: -(kv[1] or 0))]
-    elif isinstance(languages, list):
-        items = []
-        for it in languages:
-            if isinstance(it, dict):
-                items.append((it.get("name") or it.get("language"), it.get("size") or it.get("bytes") or 0))
-            elif isinstance(it, str):
-                items.append((it, 0))
-        names = [n for n, _ in sorted(items, key=lambda x: -x[1]) if n]
-    return ", ".join(names[:top])
-
-
-def build_text(name, description, topics, languages, readme):
-    parts = []
-    if name:
-        parts.append(name.strip())
-    if description and description.strip():
-        parts.append(description.strip())
-    if topics:
-        parts.append("Topics: " + ", ".join(topics))
-    lang = languages_to_text(languages)
-    if lang:
-        parts.append("Langages: " + lang)
-    body = clean_readme(readme)
-    if body:
-        parts.append(body)
-    text = ". ".join(p.rstrip(".") for p in parts[:-1]) if body else ". ".join(p.rstrip(".") for p in parts)
-    if body:
-        text = (text + ". " if text else "") + body
-    return "passage: " + text
-
-
-def text_hash(text):
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
 
 # Modèle
 _MODEL = None
@@ -227,6 +160,28 @@ def get_model(model_name):
         _MODEL, _MODEL_NAME = model, model_name
     return _MODEL
 
+def release_gpu():
+    """
+    Libère le modèle, puis la mémoire GPU que PyTorch garde en cache. Renvoie True si un modèle a été libéré.
+    Ne fait rien (et ne touche pas au GPU) si aucun modèle n'a été chargé dans ce processus.
+    Le contexte du pilote (runtime Level Zero/CUDA) n'est lui libéré qu'à la fin du processus.
+    """
+    global _MODEL, _MODEL_NAME
+    if _MODEL is None:
+        return False
+    device = str(getattr(_MODEL, "device", None) or _RUNTIME_DEVICE or "cpu")
+    _MODEL = None
+    _MODEL_NAME = None
+    gc.collect()
+    import torch
+
+    backend = getattr(torch, device_type(device), None)
+    if backend is not None and hasattr(backend, "synchronize"):
+        backend.synchronize()   # attend la fin des calculs en cours
+    gc.collect()
+    if backend is not None and hasattr(backend, "empty_cache"):
+        backend.empty_cache()   # rend au pilote la mémoire gardée en cache
+    return True
 
 def embed(texts, model_name):
     emb = get_model(model_name).encode(texts, batch_size=BATCH_SIZE, normalize_embeddings=True,
@@ -288,7 +243,7 @@ def sync_once():
 
         # Vérifie quels dépôts sont nouveaux ou ont changé depuis leur vectorisation 
         with conn.cursor() as cur:
-            cur.execute(QUERY_CHANGES)
+            cur.execute(sql.SQL(QUERY_CHANGES).format(table = table_ident()),(model_name,),)
             changes = cur.fetchall()
         todo = []
         for rid, changed_at in changes:
@@ -300,7 +255,7 @@ def sync_once():
                 todo.append(rid)
         if LIMIT:
             todo = todo[:LIMIT]
-        print(f"Modèle : {model_name} | {len(changes)} dépôts en base | {len(existing)} déjà vectorisés "
+        print(f"Modèle : {model_name} | {len(changes)} dépôts non vectorisé | {len(existing)} déjà vectorisés "
               f"| {len(todo)} à traiter.", flush=True)
         stale = sum(1 for v in existing.values() if v[1] != model_name)
         if stale:
@@ -310,7 +265,7 @@ def sync_once():
         inserted = unchanged = 0
         if todo:
             n_chunks = math.ceil(len(todo) / CHUNK_ROWS)
-            with Prefetcher.Prefetcher(lambda: _chunk_source(todo, existing, model_name), PREFETCH_CHUNKS) as chunks:
+            with prefetcher.Prefetcher(lambda: _chunk_source(todo, existing, model_name), PREFETCH_CHUNKS) as chunks:
                 # Le thread prépare le 1er lot pendant qu'on charge le modèle
                 get_model(model_name)
                 for n, ids, texts, hashes, same in chunks:
@@ -333,10 +288,19 @@ def sync_once():
                           f"(total {inserted + unchanged}/{len(todo)})", flush=True)
                 print(f"  attente cumulée d'un lot préchargé : {chunks.wait_seconds:.1f} s ", flush=True)
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
         conn.close()
+        
+        try:
+            if release_gpu():
+                print("Memory clean succés", flush=True)
+        except Exception as exc:
+            print(f"Avertissement : libération du GPU impossible : {exc}", flush=True)
 
     print(f"Passe terminée en {time.time() - t0:.0f} s : {inserted} insérés/mis à jour, {unchanged} inchangés.", flush=True)
 
@@ -355,7 +319,8 @@ def main():
                     sync_once()
                 # on ne tue pas le service pour une erreur ponctuelle
                 except Exception as exc:
-                    print(f"Erreur pendant la passe : {exc}", flush=True)
+                    print(f"Erreur pendant la passe : {exc!r}")
+                    traceback.print_exc()
                 time.sleep(SYNC_INTERVAL)
     else:
         sys.exit("Usage : python embed_repos.py [sync]")
